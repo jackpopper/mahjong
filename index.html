@@ -387,7 +387,8 @@
           <li>流局時はテンパイ料（合計3000点）の受け渡しあり。親がテンパイなら連荘します。</li>
           <li>本場：流局のたびに1本場ずつ積みます（親の和了による連荘でも1本場積みます）。次の和了時に1本場につき300点が加算されます（ロンは放銃者が300点×本場数、ツモは各家が100点×本場数ずつ追加で支払います）。流し満貫にもその時点の本場分がツモと同様に加算されます。三家和了・四風連打の流局でも本場は積みます。親以外の和了で本場は0に戻ります。</li>
           <li>誰かの持ち点がマイナスになったら、その時点で終局します。</li>
-          <li>CPUの打牌は、まずシャンテン数が最小になる切り方に絞ってから、その中で期待値（受け入れ枚数と残り巡目から見積もる和了確率×見込み打点−相手のリーチに対する放銃の期待損失）が一番高い牌を切ります。テンパイや満貫級の好形は相手リーチにも押し気味に打ちます。鳴きはシャンテンが下がって役の道が残る場合にし、見込み打点が低い手では見送ります。待ちが悪くなる暗槓はしません。</li>
+          <li>CPUの打牌は、まずシャンテン数が最小になる切り方に絞ってから、その中で期待値（受け入れ枚数と残り巡目から見積もる和了確率×見込み打点−放銃の期待損失）が一番高い牌を切ります。放銃の危険度は、現物・スジ・壁・字牌の見え枚数に加え、スジの根拠を捨て牌の順序で割り引く（リーチ後のツモ切りのスジは数えない、序盤のスジは薄く見る）ことや、副露・捨て牌の偏りから読む染め手の兆候、リーチしていない副露者のテンパイ確率まで見て見積もります。手が弱いときや終盤は安全牌への回避（ベタオリ）も選びます。</li>
+          <li>CPUは点数状況も見ます。順位と点差、東4局（オーラス）では「上の順位を抜くのに必要な打点」を計算し、トップ目は放銃を避けてダマテンで守り、ラス目は必要な打点を狙って押し気味に打ち、必要打点に届かない安い鳴きは見送ります。残り巡目が少ないほど打点より速度を優先します。鳴きはシャンテンが下がって役の道が残る場合にし、見込み打点が低い手では見送ります。待ちが悪くなる暗槓はしません。</li>
         </ul>
         <div class="modal-actions"><button class="btn primary" id="btn-rules-close" type="button">閉じる</button></div>
       </div>
@@ -1979,39 +1980,221 @@ function winProbEstimate(shanten, ukeTiles, unknown, selfDraws, totalDrawsLeft){
   const conv = shanten===1 ? 0.34 : shanten===2 ? 0.20 : 0.11; /* テンパイ後に和了まで届く割合（遠い手ほど残り巡目が少ない） */
   return pTenpai * conv;
 }
-/* リーチしている相手に放銃したときの平均的な支払い見込み */
-function riichiThreatScore(rp){
-  return (rp.seat===G.dealer ? 7700 : 5200) + (G.honba||0)*300 + 700; /* ドラ・一発などの平均上乗せ分 */
+/* ================= (1) 危険度評価の精緻化 =================
+   脅威はリーチ者だけではない。副露が進んだ相手もテンパイ確率を見積もって脅威に加える。
+   危険度は「現物・スジ・壁・字牌の見え枚数」に加えて、
+   - スジの信頼度を捨て牌の順序で変える（リーチ後にツモ切りした牌のスジは根拠にならない／
+     序盤の切り牌のスジは薄い／リーチ宣言牌のスジは濃い）
+   - 染め手の兆候（副露と捨て牌の色の偏り）で、その色の牌の危険度と想定打点を上げる
+   を反映する。戻り値は脅威オブジェクトの配列で、各要素は
+   { player, riichi, weight(テンパイ確度 0..1), score(放銃時の想定支払い), commitment } */
+/* リーチ宣言牌が河の何枚目か（無ければ -1）。これより後の捨て牌はツモ切りで待ちの情報を持たない */
+function riichiDiscardIndex(rp){
+  for(let i=0;i<rp.discards.length;i++) if(rp.discards[i].riichiD) return i;
+  return -1;
 }
-/* danger of discarding tile type t against riichi opponents (0 = genbutsu/safe, ~100 = very dangerous) */
-function tileDanger(t, threats, seen, ownCounts){
-  let worst = 0;
-  for(const rp of threats){
-    const gen = new Set(rp.discards.map(d=>d.t));
-    if(gen.has(t)) continue; /* safe against this player */
-    let d;
-    if(t>=27){
-      const vis = seen[t] + ownCounts[t];
-      if(t>=31 || t===27 + ((rp.seat - G.dealer + 4) % 4) || t===27) d = vis>=3 ? 30 : vis===2 ? 55 : vis===1 ? 75 : 90;
-      else d = vis>=3 ? 15 : vis===2 ? 35 : vis===1 ? 50 : 65;
-    } else {
-      const rank = t%9 + 1;
-      d = [0,30,48,62,76,82,76,62,48,30][rank];
-      const base = t - (rank-1);
-      /* suji: partner (rank±3) is genbutsu */
-      let suji = 0;
-      if(rank-3>=1 && gen.has(base+rank-4)) suji++;
-      if(rank+3<=9 && gen.has(base+rank+2)) suji++;
-      if(suji===2) d *= 0.30; else if(suji===1) d *= 0.48;
-      /* kabe: all 4 of a neighbour are visible */
-      if(rank>1 && seen[t-1]+ownCounts[t-1]>=4) d *= 0.55;
-      if(rank<9 && seen[t+1]+ownCounts[t+1]>=4) d *= 0.55;
-      /* tiles heavily discarded by anyone are a bit safer */
-      if(seen[t]>=3) d *= 0.6; else if(seen[t]===2) d *= 0.8;
+/* 染め手の兆候：副露が一色＋字牌に寄っているか、捨て牌でほとんど切っていない色があるか。
+   戻り値 { suit: 色(0..2、無ければ-1), level: 0..1（1=副露でほぼ確定） } */
+function suitCommitment(rp){
+  let suit = -1, level = 0;
+  const meldTiles = [];
+  for(const m of rp.melds) for(const x of m.tiles) meldTiles.push(x.t);
+  if(meldTiles.length){
+    const suits = new Set(meldTiles.filter(t=>t<27).map(t=>(t/9)|0));
+    if(suits.size===1){
+      suit = Array.from(suits)[0];
+      level = rp.melds.length>=3 ? 1 : rp.melds.length===2 ? 0.8 : 0.45;
+    } else if(suits.size>1){
+      return { suit:-1, level:0 };
     }
-    if(d > worst) worst = d;
   }
-  return worst;
+  /* 捨て牌の偏り：ある色をほとんど切らず、他色ばかり切っていると、その色が本命の兆候 */
+  if(rp.discards.length>=6){
+    const cnt = [0,0,0];
+    for(const d of rp.discards) if(d.t<27) cnt[(d.t/9)|0]++;
+    for(let s=0;s<3;s++){
+      const others = cnt[(s+1)%3] + cnt[(s+2)%3];
+      if(cnt[s]<=1 && others>=5){
+        const lv = 0.55;
+        if(lv > level){ suit = s; level = lv; }
+      }
+    }
+  }
+  return { suit:suit, level:level };
+}
+/* その相手に放銃したときの平均的な支払い見込み */
+function opponentThreatScore(q, commitment){
+  if(q.riichi){
+    let s = (q.seat===G.dealer ? 7700 : 5200) + (G.honba||0)*300 + 700; /* ドラ・一発などの平均上乗せ分 */
+    if(q.doubleRiichi) s += 1000;
+    if(commitment && commitment.level>=0.8) s += 2800; /* リーチ＋染め手濃厚は満貫級を見込む */
+    else if(commitment && commitment.level>=0.5) s += 1200;
+    return s;
+  }
+  /* 副露した相手：役牌・ドラ・染め手の気配で見積もる */
+  let s = 2600 + q.melds.length*700;
+  const seatWind = 27 + ((q.seat - G.dealer + 4) % 4);
+  for(const m of q.melds){
+    if(m.kind==="chi") continue;
+    const tt = m.tiles[0].t;
+    if(tt>=31 || tt===seatWind || tt===27) s += 900;               /* 役牌の刻子 */
+    const doraTypes = G.doraIndicators.map(nextDora);
+    if(doraTypes.includes(tt)) s += m.tiles.filter(x=>doraTypes.includes(x.t)).length * 900;
+  }
+  if(commitment && commitment.level>=0.8) s = Math.max(s, 7700);   /* 染め手の副露は満貫級 */
+  else if(commitment && commitment.level>=0.5) s += 1500;
+  return s;
+}
+function riichiThreatScore(rp){ return opponentThreatScore(rp, suitCommitment(rp)); }
+/* 脅威一覧：リーチ者は weight=1。副露者は「副露数と進行度」からテンパイ確率を weight にする */
+function collectThreats(p){
+  const threats = [];
+  const totalLeft = Math.max(0, drawableLeft());
+  const progress = 1 - totalLeft/70; /* 0=序盤 → 1=終盤 */
+  for(const q of G.players){
+    if(q.seat===p.seat) continue;
+    const commitment = suitCommitment(q);
+    if(q.riichi){
+      threats.push({ player:q, riichi:true, weight:1, score:opponentThreatScore(q, commitment), commitment:commitment });
+      continue;
+    }
+    const openMelds = q.melds.filter(m=>m.open).length;
+    if(openMelds===0) continue;
+    /* テンパイ確度の目安：副露が多いほど・局が進むほど高い。1副露の序盤はほぼ脅威にしない */
+    let w = [0, 0.10, 0.34, 0.68, 0.92][openMelds] + progress*0.12;
+    if(commitment.level>=0.8) w += 0.08; /* 染め手は仕掛けの意図がはっきりしている分、進みが速い */
+    w = Math.min(0.95, w);
+    if(w < 0.25) continue;
+    threats.push({ player:q, riichi:false, weight:w, score:opponentThreatScore(q, commitment), commitment:commitment });
+  }
+  return threats;
+}
+/* 1人の脅威に対する牌 t の危険度（0=現物で安全 〜 100=最も危険）。テンパイ確度は掛けない素の値 */
+function dangerAgainst(t, th, seen, ownCounts){
+  const rp = th.player;
+  const gen = new Set(rp.discards.map(d=>d.t));
+  if(gen.has(t)) return 0; /* 現物：その相手の捨て牌にある牌はフリテンでロンされない（リーチ有無を問わない） */
+  const rIdx = th.riichi ? riichiDiscardIndex(rp) : -1;
+  /* スジの根拠になる捨て牌は「リーチ宣言までの捨て牌」だけ。宣言後のツモ切りのスジは数えない */
+  const sujiDiscards = rIdx>=0 ? rp.discards.slice(0, rIdx+1) : rp.discards;
+  let d;
+  if(t>=27){
+    const vis = seen[t] + ownCounts[t]; /* 自分から見えている枚数（場の公開情報＋自分の手牌） */
+    if(vis>=4) return 0;                /* 4枚すべて見えている＝相手は持っていない */
+    const yakuhai = t>=31 || t===27 + ((rp.seat - G.dealer + 4) % 4) || t===27;
+    if(yakuhai) d = vis===3 ? 26 : vis===2 ? 52 : vis===1 ? 74 : 90;
+    else d = vis===3 ? 12 : vis===2 ? 32 : vis===1 ? 48 : 62; /* 客風は対子・単騎でしか当たらない */
+    if(th.commitment.level>=0.5 && vis<=1) d *= 1.12; /* 染め手の字牌は単騎・双碰の本命になりやすい */
+  } else {
+    const rank = t%9 + 1;
+    d = [0,30,48,62,76,82,76,62,48,30][rank];
+    const base = t - (rank-1);
+    /* スジ：相方（rank±3）が宣言までの捨て牌にあるか。信頼度は切られた順序で変える
+       （宣言牌=1.0、終盤寄りの切り=0.9、中盤=0.75、序盤=0.55、1枚目=0.4） */
+    const sujiStrength = partner => {
+      for(let i=0;i<sujiDiscards.length;i++){
+        if(sujiDiscards[i].t !== partner) continue;
+        if(rIdx>=0 && i===rIdx) return 1.0;
+        if(i>=5) return 0.9;
+        if(i>=3) return 0.75;
+        if(i>=1) return 0.55;
+        return 0.4;
+      }
+      return 0;
+    };
+    const sLow = rank-3>=1 ? sujiStrength(base+rank-4) : 0;
+    const sHigh = rank+3<=9 ? sujiStrength(base+rank+2) : 0;
+    if(sLow>0 && sHigh>0) d *= 1 - 0.72 * Math.min(sLow, sHigh);       /* 両スジ：強ければ約0.28倍 */
+    else if(sLow>0 || sHigh>0) d *= 1 - 0.55 * Math.max(sLow, sHigh);  /* 片スジ：強い宣言牌スジで約0.45倍、序盤の片スジは約0.78倍止まり */
+    /* 壁：隣の牌が自分から4枚見えていれば、その側の両面・嵌張待ちはあり得ない。3枚でも少し薄い */
+    if(rank>1){ const kv = seen[t-1]+ownCounts[t-1]; if(kv>=4) d *= 0.45; else if(kv===3) d *= 0.85; }
+    if(rank<9){ const kv = seen[t+1]+ownCounts[t+1]; if(kv>=4) d *= 0.45; else if(kv===3) d *= 0.85; }
+    /* その牌自体の見え枚数：3枚見えていれば単騎待ちしか残らない */
+    const selfVis = seen[t] + ownCounts[t];
+    if(selfVis>=4) return 0;
+    if(selfVis===3) d *= 0.45; else if(selfVis===2) d *= 0.8;
+    /* リーチ宣言牌のまたぎ（宣言牌の隣）は宣言時の手替わりで残りやすい分、少し危険 */
+    if(rIdx>=0){
+      const rd = rp.discards[rIdx];
+      if(rd.t<27 && ((rd.t/9)|0)===((t/9)|0) && Math.abs(rd.t - t)===1) d *= 1.12;
+    }
+    /* 染め手の兆候：本命の色は危険度を上げ、その色を多く切っている相手には少し下げる */
+    if(th.commitment.suit>=0){
+      if(((t/9)|0)===th.commitment.suit) d *= 1 + 0.22*th.commitment.level;
+      else {
+        let cut = 0;
+        for(const dd of rp.discards) if(dd.t<27 && ((dd.t/9)|0)===((t/9)|0)) cut++;
+        if(cut>=4) d *= 0.92;
+      }
+    }
+  }
+  return Math.min(97, d);
+}
+/* 牌 t を切ったときの危険度（最悪の相手基準、テンパイ確度込み）と放銃の期待損失。
+   期待損失は「危険度100の無筋中張牌で放銃率およそ15%」を基準に、脅威ごとに
+   （危険度×テンパイ確度×想定打点）で出し、最大のものを採用する（2人目以降はダブルロンの分だけ薄く加える） */
+function tileDangerInfo(t, threats, seen, ownCounts){
+  let worst = 0, losses = [];
+  for(const th of threats){
+    const d = dangerAgainst(t, th, seen, ownCounts);
+    const weighted = d * (th.riichi ? 1 : th.weight);
+    if(weighted > worst) worst = weighted;
+    losses.push((d/100) * 0.15 * th.weight * th.score);
+  }
+  losses.sort((a,b)=>b-a);
+  let loss = losses.length ? losses[0] : 0;
+  if(losses.length>1) loss += losses[1] * 0.3;
+  return { danger:worst, loss:loss };
+}
+/* 旧インターフェース（脅威はプレイヤー配列）を使う呼び出し向け */
+function tileDanger(t, threats, seen, ownCounts){
+  const wrapped = threats.map(q=> q && q.player ? q : { player:q, riichi:!!(q&&q.riichi), weight:1, score:riichiThreatScore(q), commitment:suitCommitment(q) });
+  return tileDangerInfo(t, wrapped, seen, ownCounts).danger;
+}
+/* ================= (2) 点数状況とオーラス条件 =================
+   順位・点差・残り巡目から「この局で何を目指すか」を数値化する。
+   - オーラス（東4局）では、上の順位を抜くのに必要な打点を2通り出す：
+     need＝他家からロンした場合に必要な点数、needFromAbove＝すぐ上の相手から直撃した場合
+     （相手の失点分だけ半分で済む）。ツモはその中間あたりになる。
+   - 1位ならリードの大きさで守備係数（defense）を上げ、4位なら攻め係数（push）を上げる。
+   - 残り巡目で速度（speedW）と打点（valueW）の重みを入れ替える：序盤は打点、終盤は速度。 */
+function analyzeSituation(p, totalDrawsLeft, selfDraws){
+  const sorted = G.players.slice().sort((a,b)=> b.score - a.score || a.seat - b.seat);
+  const rank = sorted.findIndex(q=>q.seat===p.seat) + 1;
+  const above = rank>1 ? sorted[rank-2] : null;
+  const below = rank<4 ? sorted[rank] : null;
+  const gapAbove = above ? above.score - p.score : 0;
+  const leadBelow = below ? p.score - below.score : 0;
+  const isLast = G.roundNum>=4;
+  const need = above ? gapAbove + 100 : 0;                          /* 点数は100点単位なので「同点」では抜けない */
+  const needFromAbove = above ? Math.ceil((gapAbove + 100)/2/100)*100 : 0;
+  const phase = selfDraws>=9 ? "early" : selfDraws>=5 ? "mid" : selfDraws>=3 ? "late" : "final";
+  let defense = 1, push = 1, valueW = 1, speedW = 1;
+  if(isLast){
+    if(rank===1){
+      /* トップ目：リードが小さいほどテンパイ料で逆転され得るので守り一辺倒にはしない */
+      defense = leadBelow<=1500 ? 1.25 : leadBelow<=3900 ? 1.45 : 1.65;
+      push = 0.7;
+    } else if(rank===4){
+      /* ラス目：放銃しても順位は下がらない。必要な打点を狙って押し切る */
+      defense = 0.55; push = 1.5;
+      valueW = needFromAbove>=7700 ? 1.7 : 1.25;
+    } else if(needFromAbove<=3900){
+      /* 2・3位で射程圏内：安い速い和了で順位が上がる。速度優先 */
+      speedW = 1.35; valueW = 0.8; push = 1.15; defense = 0.95;
+    } else {
+      /* 2・3位だが満貫級が必要：打点を伸ばしにいく */
+      valueW = 1.5; push = 1.25; defense = 0.85;
+    }
+  } else {
+    if(rank===4 && gapAbove>=8000){ valueW = 1.25; push = 1.15; defense = 0.9; }
+    if(rank===1 && leadBelow>=8000) defense = 1.15;
+  }
+  if(phase==="late" || phase==="final"){ speedW *= 1.3; valueW *= 0.65; }
+  else if(phase==="early"){ valueW *= 1.15; }
+  return { rank:rank, above:above, below:below, gapAbove:gapAbove, leadBelow:leadBelow,
+           isLast:isLast, need:need, needFromAbove:needFromAbove, phase:phase,
+           defense:defense, push:push, valueW:valueW, speedW:speedW, selfDraws:selfDraws };
 }
 function cpuChooseDiscard(p){
   /* riichi: always tsumogiri */
@@ -2023,13 +2206,16 @@ function cpuChooseDiscard(p){
   const meldCounts = countsOf(allMeldTiles(p));
   const meldObjs = allMeldTiles(p);
   const baseSeen = seenCounts();
-  const threats = G.players.filter(q=> q.seat!==p.seat && q.riichi);
+  /* (1) 脅威はリーチ者＋テンパイ確度が無視できない副露者（collectThreats） */
+  const threats = collectThreats(p);
   /* 期待値計算の前提：残りツモ回数と、まだ見えていない牌の枚数 */
   const totalDrawsLeft = Math.max(0, drawableLeft());
   const selfDraws = Math.max(0, Math.ceil(totalDrawsLeft / 4));
   const seenSum = baseSeen.reduce((a,b)=>a+b, 0);
   const unknown = Math.max(1, 136 - seenSum - p.hand.length);
-  const maxThreatScore = threats.length ? Math.max.apply(null, threats.map(riichiThreatScore)) : 0;
+  /* (2) 点数状況：順位・点差・オーラス条件・残り巡目から攻守と速度／打点の重みを決める */
+  const sit = analyzeSituation(p, totalDrawsLeft, selfDraws);
+  const ownCountsAll = countsOf(p.hand);
   /* evaluate every distinct discard type */
   const cands = [];
   const seenTypes = new Set();
@@ -2051,31 +2237,61 @@ function cpuChooseDiscard(p){
     const closed = p.melds.every(m=>!m.open);
     const est = estimateHandValue(p, counts, p.melds, objs, closed && uke.shanten<=1);
     const pWin = winProbEstimate(uke.shanten, uke.tiles, unknown, selfDraws, totalDrawsLeft);
-    const danger = threats.length ? tileDanger(tile.t, threats, baseSeen, countsOf(p.hand)) : 0;
-    /* 危険度100の無筋中張牌で放銃率およそ15%と置く */
-    let dealLoss = threats.length ? (danger/100) * 0.15 * maxThreatScore : 0;
-    /* 押し引き：テンパイ、または満貫級の見込みがある好形1シャンテンは押しに寄せ、
-       放銃損失を割り引く。さらに損失自体に上限を付け、相手リーチ時に
-       安全牌で手を壊す（シャンテンが後退する）選択が勝たないようにする */
-    const pushing = uke.shanten===0 || (uke.shanten===1 && uke.tiles>=6 && est.score>=7700);
-    if(pushing) dealLoss *= 0.45;
-    const lossCap = pushing ? 1100 : 800;
+    /* (1) 危険度と放銃の期待損失（脅威ごとに危険度×テンパイ確度×想定打点で計算済み） */
+    const dinfo = threats.length ? tileDangerInfo(tile.t, threats, baseSeen, ownCountsAll) : { danger:0, loss:0 };
+    const danger = dinfo.danger;
+    let dealLoss = dinfo.loss;
+    /* (2) 押し引きは点数状況で変わる：
+       - オーラスのラス目など「攻め」では、好形1シャンテンでも押しに寄せる
+       - オーラスのトップ目など「守り」では、テンパイ以外は押しに寄せない */
+    let pushing = uke.shanten===0 || (uke.shanten===1 && uke.tiles>=6 && est.score>=7700);
+    if(sit.push>=1.4 && uke.shanten===1 && uke.tiles>=4 && est.score>=5200) pushing = true;
+    if(sit.defense>=1.4 && uke.shanten!==0) pushing = false;
+    if(pushing) dealLoss *= sit.push>=1.4 ? 0.32 : 0.45;
+    dealLoss *= sit.defense;
+    /* 損失の上限：攻めている手では低く抑え、安全牌で手を壊す選択が勝たないようにする。
+       逆に、見込みの薄い手（2シャンテン以下・安い・終盤）や守り局面では上限を上げ、
+       期待損失がそのまま効いて安全牌へのベタオリが選べるようにする */
+    const weakHand = uke.shanten>=2 || est.score<=3900 || (uke.shanten===1 && uke.tiles<6) || sit.defense>=1.45;
+    const lossCap = pushing ? 1100 : weakHand ? 2400 : 800;
     if(dealLoss > lossCap) dealLoss = lossCap;
-    const ev = pWin * est.score - dealLoss;
-    /* 期待値を主軸に、同程度なら受け入れの広さ・形・手役の含みで選ぶ */
-    let score = ev*10 + uke.tiles*14 + uke.kinds*40 + shapeBonus(counts)*0.6 + valueBonus(p, total)*0.15;
+    let ev = pWin * est.score - dealLoss;
+    /* (2) オーラスの順位条件：上の順位を抜ける打点に届く候補には順位1つ分の価値を上乗せし、
+       終盤でテンパイしても必要打点に届かない候補は割り引く（届く手を残す候補があればそちらが勝つ） */
+    if(sit.isLast && sit.rank>1 && est.score>0){
+      if(est.score >= sit.needFromAbove) ev += pWin * 1800;
+      else if(uke.shanten===0 && (sit.phase==="late" || sit.phase==="final")) ev -= pWin * 600;
+    }
+    /* 期待値を主軸に、同程度なら受け入れの広さ・形・手役の含みで選ぶ。
+       受け入れ（速度）と手役の含み（打点）の重みは残り巡目と点数状況で入れ替える */
+    let score = ev*10 + uke.tiles*14*sit.speedW + uke.kinds*40*sit.speedW + shapeBonus(counts)*0.6 + valueBonus(p, total)*0.15*sit.valueW;
     if(obj.red) score -= 650;                       /* keep aka-dora */
     cands.push({ obj:obj, type:tile.t, shanten:uke.shanten, ukeTiles:uke.tiles, score:score, danger:danger, ev:ev, estScore:est.score });
   }
   if(!cands.length) return p.hand[p.hand.length-1];
   /* 辞書式に選ぶ：まず最小シャンテンの候補だけに絞り、その中だけで期待値・受け入れを比べる。
      シャンテンを犠牲にするのは、1シャンテン後退しても見込み打点が満貫級に跳ね上がり、
-     最小シャンテン側の最善より大きく上回る場合（混一色狙いなど）だけに限る */
+     最小シャンテン側の最善より大きく上回る場合（混一色狙いなど）だけに限る。
+     打点狙いの後退は残り巡目に余裕があるときだけ（終盤は速度が正義）で、
+     オーラスのトップ目が守る場面では行わない */
   const minShanten = Math.min.apply(null, cands.map(c=>c.shanten));
   let pool = cands.filter(c=>c.shanten===minShanten);
   const poolBestEst = Math.max.apply(null, pool.map(c=>c.estScore));
-  const jumpers = cands.filter(c=> c.shanten===minShanten+1 && c.estScore>=7700 && c.estScore>=poolBestEst+3000);
+  const jumpers = (selfDraws>=5 && sit.defense<1.4)
+    ? cands.filter(c=> c.shanten===minShanten+1 && c.estScore>=7700 && c.estScore>=poolBestEst+3000)
+    : [];
   if(jumpers.length) pool = pool.concat(jumpers);
+  /* (1)+(2) 守りの候補：脅威がいて、手が弱い／守り局面／終盤のときは、
+     シャンテンが1〜2つ後退しても現物級に安全な牌を候補に加える（ベタオリ）。
+     期待損失の差がスコアに効いているので、安全な候補が本当に得なときだけ選ばれる */
+  if(threats.length){
+    const foldRange = sit.defense>=1.45 ? minShanten+2 : minShanten+1;
+    const weakOrLate = minShanten>=2 || sit.defense>=1.25 || sit.phase==="late" || sit.phase==="final";
+    if(weakOrLate){
+      const safe = cands.filter(c=> c.shanten>minShanten && c.shanten<=foldRange && c.danger<=15 && !pool.includes(c));
+      if(safe.length) pool = pool.concat(safe);
+    }
+  }
   pool.sort((a,b)=> b.score - a.score);
   return pool[0].obj;
 }
@@ -2101,6 +2317,19 @@ function cpuRiichiDecision(p, disc){
   const damaten = estimateHandValue(p, counts, p.melds, objs, false);
   /* 役なし（ドラだけ）のテンパイはリーチしないと和了できない */
   if(damaten.yakuHan <= 0) return true;
+  /* (2) オーラスの点数状況：
+     - トップ目はダマテンで様子を見る（リーチ棒1000点の供出と、リーチ後の自動ツモ切りで
+       守れなくなるリスクが、リードを守る局面では割に合わない）
+     - 2位以下は「リーチ込みで初めて必要打点に届く」手なら、満貫級ダマテンのセオリーより
+       順位条件を優先してリーチする。逆にダマテンのままでも必要打点に届くなら隠してロン率を取る */
+  const sitR = analyzeSituation(p, Math.max(0, drawableLeft()), Math.max(0, Math.ceil(Math.max(0, drawableLeft())/4)));
+  if(sitR.isLast && sitR.rank===1) return false;
+  if(sitR.isLast && sitR.rank>1){
+    const riichiEst = estimateHandValue(p, counts, p.melds, objs, true);
+    if(damaten.score < sitR.needFromAbove && riichiEst.score >= sitR.needFromAbove) return true;
+    if(damaten.score >= sitR.need && waitTiles <= 4) return false;
+    if(sitR.rank===4 && waitTiles >= 2) return true; /* ラス目は点数を伸ばすリーチを優先 */
+  }
   /* 満貫級のダマテンは、待ちが狭ければ隠したままロン率を取る。
      待ちが広ければリーチの上乗せ（1翻＋一発・裏ドラ期待）の方が期待値が高い */
   if(damaten.score >= 7700 && waitTiles <= 4) return false;
@@ -2264,8 +2493,17 @@ function chiConfirmsSanshoku(afterDiscardCounts, melds, chiSeqStart){
    2シャンテンでは2翻以上、それより遠い手は役満級の寄り（5翻相当）がないと通さない。
    ドラが多いほど potential が上がって鳴きやすくなる。すでに副露している手は敷居を1下げる */
 function cpuCallValueOk(p, handCountsAfterCall, meldsAfter, afterShanten, totalTileObjs){
-  if(afterShanten<=0) return true;
   const doraTypes = G.doraIndicators.map(nextDora);
+  /* (2) 点数状況：オーラスで必要打点が満貫級なのに、鳴いて安いテンパイに固定してしまうと
+     順位が動かないまま終局する。まだ巡目が残っているなら門前で打点を伸ばす道を残す */
+  if(afterShanten<=0){
+    const sit0 = analyzeSituation(p, Math.max(0, drawableLeft()), Math.max(0, Math.ceil(Math.max(0, drawableLeft())/4)));
+    if(sit0.isLast && sit0.rank>1 && sit0.needFromAbove>=5200 && sit0.selfDraws>=3){
+      const est0 = estimateHandValue(p, handCountsAfterCall, meldsAfter, totalTileObjs || null, false);
+      if(est0.score>0 && est0.score < sit0.needFromAbove) return false;
+    }
+    return true;
+  }
   let dora = 0;
   if(totalTileObjs){
     for(const x of totalTileObjs){ if(doraTypes.includes(x.t)) dora++; if(x.red) dora++; }
@@ -2279,9 +2517,21 @@ function cpuCallValueOk(p, handCountsAfterCall, meldsAfter, afterShanten, totalT
   /* (3) 推定打点が高い手（満貫級）は、期待値が高いので鳴きの敷居を1下げる */
   const est = estimateHandValue(p, handCountsAfterCall, meldsAfter, totalTileObjs || null, false);
   const richHand = est.score >= 7700 ? 1 : 0;
-  if(afterShanten===1) return potential + openBonus + richHand >= 1;
-  if(afterShanten===2) return potential + openBonus + richHand >= 2;
-  return potential + openBonus + richHand >= 5;
+  /* (2) 点数状況による敷居の調整：オーラスで必要打点に届く見込みの鳴きは通しやすく、
+     届かない安い鳴きは通しにくくする。トップ目のオーラスでは安易に開いて放銃リスクを増やさない。
+     終盤（残り4巡以下）の遠い鳴きは、間に合う見込みが薄いので敷居を上げる */
+  const sit = analyzeSituation(p, Math.max(0, drawableLeft()), Math.max(0, Math.ceil(Math.max(0, drawableLeft())/4)));
+  let sitAdj = 0;
+  if(sit.isLast){
+    if(sit.rank===1) sitAdj = -1;
+    else if(est.score >= sit.needFromAbove && est.score>0) sitAdj = 1;
+    else if(sit.needFromAbove>=5200) sitAdj = -1;
+    else sitAdj = 1; /* 射程圏内：速さ優先で通しやすく */
+  }
+  if(sit.selfDraws<=4 && afterShanten>=2) sitAdj -= 1;
+  if(afterShanten===1) return potential + openBonus + richHand + sitAdj >= 1;
+  if(afterShanten===2) return potential + openBonus + richHand + sitAdj >= 2;
+  return potential + openBonus + richHand + sitAdj >= 5;
 }
 function cpuWantsPon(p, tile){
   if(p.riichi) return false;

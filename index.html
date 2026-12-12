@@ -80,7 +80,9 @@
         height:38px; min-height:38px; }
       .area-left .melds, .area-right .melds{ height:76px; min-height:76px; }
       .area-tr .melds, .area-br .melds{ justify-content:flex-end; }
-      .meld{ display:flex; gap:1px; background:rgba(0,0,0,.18); padding:2px; border-radius:4px; }
+      .meld{ display:flex; gap:1px; background:rgba(0,0,0,.18); padding:2px; border-radius:4px; align-items:center; }
+      /* 鳴いた牌は横向きに置く。回転で横にはみ出す分（高さと幅の差の半分）を左右マージンで確保する */
+      .tile.called-side{ transform:rotate(90deg); margin:0 calc(var(--w) * .18); }
 
       .discards{
         display:grid; grid-template-columns:repeat(6, var(--dt,31px)); gap:1px 2px;
@@ -384,7 +386,8 @@
           <li>フリテンあり：自分の捨て牌に和了牌が含まれている間はロンできません。また、ロンできる牌を見逃すとフリテンになります（リーチしていない場合は自分の次のツモまで、リーチ後はその局が終わるまで続きます）。ツモ和了はフリテンでもできます。</li>
           <li>ダブルロンあり：放銃者は両方の和了者に支払い、供託のリーチ棒は放銃者に近い順の和了者が受け取ります。三家和了（3人同時ロン）は流局です。</li>
           <li>四風連打：鳴きが入っていない状態で、4人全員が最初の捨て牌で同じ風牌（東・南・西・北のいずれか）を切ると流局です。点数の受け渡しはなく、リーチ棒は供託のまま次局へ持ち越し、親は連荘します。</li>
-          <li>流局時はテンパイ料（合計3000点）の受け渡しあり。親がテンパイなら連荘します。</li>
+          <li>流局時はテンパイ料（合計3000点）の受け渡しあり。親がテンパイなら連荘します。東4局（オーラス）で親がテンパイのまま流局した場合も連荘し、試合は終わりません（他家に流し満貫が成立した場合も同じです）。</li>
+          <li>鳴いた牌は副露の中で横向きに表示します。横向きの牌の位置で鳴いた相手が分かります（左端＝上家から、左から2番目＝対面から、右端＝下家から。チーは上家からなので常に左端です）。</li>
           <li>本場：流局のたびに1本場ずつ積みます（親の和了による連荘でも1本場積みます）。次の和了時に1本場につき300点が加算されます（ロンは放銃者が300点×本場数、ツモは各家が100点×本場数ずつ追加で支払います）。流し満貫にもその時点の本場分がツモと同様に加算されます。三家和了・四風連打の流局でも本場は積みます。親以外の和了で本場は0に戻ります。</li>
           <li>誰かの持ち点がマイナスになったら、その時点で終局します。</li>
           <li>CPUの打牌は、まずシャンテン数が最小になる切り方に絞ってから、その中で期待値（受け入れ枚数と残り巡目から見積もる和了確率×見込み打点−放銃の期待損失）が一番高い牌を切ります。放銃の危険度は、現物・スジ・壁・字牌の見え枚数に加え、スジの根拠を捨て牌の順序で割り引く（リーチ後のツモ切りのスジは数えない、序盤のスジは薄く見る）ことや、副露・捨て牌の偏りから読む染め手の兆候、リーチしていない副露者のテンパイ確率まで見て見積もります。手が弱いときや終盤は安全牌への回避（ベタオリ）も選びます。</li>
@@ -575,6 +578,30 @@ function backEl(cls){
   const d = document.createElement("div");
   d.className = "tile back " + (cls||"");
   return d;
+}
+/* 副露の表示順を決める。鳴いた牌（calledId）を横向きにし、置く位置で鳴いた相手を示す：
+   上家から＝左端、対面から＝左から2番目、下家から＝右端（チーは上家からなので常に左端）。
+   加槓はポンのときの鳴いた牌がそのまま横向きになる。暗槓・記録のない副露はそのままの順 */
+function meldDisplayTiles(m, ownerSeat){
+  const plain = m.tiles.map(t=>({ tile:t, called:false }));
+  if(!m.open || m.calledId==null) return plain;
+  const called = m.tiles.find(t=>t.id===m.calledId);
+  if(!called) return plain;
+  const others = m.tiles.filter(t=>t.id!==m.calledId).slice()
+    .sort((a,b)=> a.t-b.t || (a.red?1:0)-(b.red?1:0))
+    .map(t=>({ tile:t, called:false }));
+  const diff = ((m.from - ownerSeat) % 4 + 4) % 4; /* 3=上家, 2=対面, 1=下家 */
+  const pos = diff===3 ? 0 : diff===2 ? 1 : others.length;
+  others.splice(pos, 0, { tile:called, called:true });
+  return others;
+}
+function meldTileEl(entry, cls){
+  const el = tileEl(entry.tile, (cls||"") + (entry.called ? " called-side" : ""));
+  if(entry.called){
+    el.setAttribute("aria-label", tileName(entry.tile.t) + (entry.tile.red ? "（赤）" : "") + "（鳴いた牌）");
+    el.setAttribute("title", "鳴いた牌");
+  }
+  return el;
 }
 </script>
 <script>
@@ -1606,7 +1633,7 @@ function doPon(token, p, tile, fromSeat){
     const idx = p.hand.findIndex(x=>x.t===tile.t && !used.includes(x));
     used.push(p.hand[idx]); p.hand.splice(idx,1);
   }
-  p.melds.push({ kind:"pon", tiles:[used[0], used[1], tile], open:true, from:fromSeat });
+  p.melds.push({ kind:"pon", tiles:[used[0], used[1], tile], open:true, from:fromSeat, calledId:tile.id });
   mjaiPush({ type:"pon", actor:p.seat, target:fromSeat, pai:mjaiTile(tile), consumed: used.map(mjaiTile) });
   p.riichi = p.riichi; // pon only when not riichi anyway
   log("<b>"+p.name+"</b> ポン（"+tileName(tile.t)+"）");
@@ -1625,7 +1652,7 @@ function doChi(token, p, tile, useTypes, fromSeat){
     used.push(p.hand[idx]); p.hand.splice(idx,1);
   }
   const all = used.concat([tile]).sort((a,b)=>a.t-b.t);
-  p.melds.push({ kind:"chi", tiles:all, open:true, from:fromSeat });
+  p.melds.push({ kind:"chi", tiles:all, open:true, from:fromSeat, calledId:tile.id });
   mjaiPush({ type:"chi", actor:p.seat, target:fromSeat, pai:mjaiTile(tile), consumed: used.map(mjaiTile) });
   log("<b>"+p.name+"</b> チー（"+tileName(tile.t)+"）");
   showCallBanner(p, "チー", tile.t);
@@ -1658,7 +1685,7 @@ async function doCallKan(token, p, tile, fromSeat){
     const idx = p.hand.findIndex(x=>x.t===tile.t);
     used.push(p.hand[idx]); p.hand.splice(idx,1);
   }
-  p.melds.push({ kind:"kan", tiles:used.concat([tile]), open:true, from:fromSeat });
+  p.melds.push({ kind:"kan", tiles:used.concat([tile]), open:true, from:fromSeat, calledId:tile.id });
   mjaiPush({ type:"daiminkan", actor:p.seat, target:fromSeat, pai:mjaiTile(tile), consumed: used.map(mjaiTile) });
   log("<b>"+p.name+"</b> カン（"+tileName(tile.t)+"）");
   showCallBanner(p, "カン", tile.t);
@@ -2694,7 +2721,7 @@ function handTilesHtml(p, winTile){
   }
   for(const m of p.melds){
     h += '<span class="meld">';
-    for(const t of m.tiles) h += tileEl(t, "").outerHTML;
+    for(const entry of meldDisplayTiles(m, p.seat)) h += meldTileEl(entry, "").outerHTML;
     h += '</span>';
   }
   h += '</div>';
@@ -2785,6 +2812,7 @@ function startRoundAfter(dealerKeeps, honbaKind){
   if(honbaKind==="draw"){ G.honba = (G.honba||0) + 1; }
   else if(honbaKind==="win"){ G.honba = dealerKeeps ? (G.honba||0) + 1 : 0; }
   if(anyTobi()){ showFinal(); return; }
+  /* 連荘（dealerKeeps）の場合は東4局でも終局せず、同じ局・同じ親で本場を積んで続ける */
   if(!dealerKeeps){
     G.dealer = (G.dealer+1)%4;
     G.roundNum++;
@@ -2942,7 +2970,9 @@ function onRyuukyoku(token){
     }
     for(const p of G.players) p.score += nagashiDeltas[p.seat];
   }
-  const dealerKeeps = nagashi.length ? nagashi.some(p=>p.seat===G.dealer) : dealerTenpai;
+  /* 親がテンパイなら連荘する。東4局（オーラス）でも同じで、他家に流し満貫が成立しても
+     親テンパイなら親は流れず、試合は終わらない。親がノーテンでも親自身の流し満貫なら連荘 */
+  const dealerKeeps = dealerTenpai || nagashi.some(p=>p.seat===G.dealer);
   // テンパイ料：合計3000点を受け渡し（1人テンパイ:+3000/-1000、2人:+1500/-1500、3人:+1000/-3000、0人・4人はなし）
   const deltas = {};
   G.players.forEach(p=>{ deltas[p.seat]=0; });
@@ -3084,7 +3114,7 @@ function render(){
           md.appendChild(tileEl(m.tiles[2], "tiny"));
           md.appendChild(backEl("tiny"));
         } else {
-          for(const t of m.tiles) md.appendChild(tileEl(t, "tiny"));
+          for(const entry of meldDisplayTiles(m, s)) md.appendChild(meldTileEl(entry, "tiny"));
         }
         meldsEl.appendChild(md);
       }

@@ -392,6 +392,7 @@
           <li>誰かの持ち点がマイナスになったら、その時点で終局します。</li>
           <li>CPUの打牌は、まずシャンテン数が最小になる切り方に絞ってから、その中で期待値（受け入れ枚数と残り巡目から見積もる和了確率×見込み打点−放銃の期待損失）が一番高い牌を切ります。放銃の危険度は、現物・スジ・壁・字牌の見え枚数に加え、スジの根拠を捨て牌の順序で割り引く（リーチ後のツモ切りのスジは数えない、序盤のスジは薄く見る）ことや、副露・捨て牌の偏りから読む染め手の兆候、リーチしていない副露者のテンパイ確率まで見て見積もります。手が弱いときや終盤は安全牌への回避（ベタオリ）も選びます。</li>
           <li>CPUは点数状況も見ます。順位と点差、東4局（オーラス）では「上の順位を抜くのに必要な打点」を計算し、トップ目は放銃を避けてダマテンで守り、ラス目は必要な打点を狙って押し気味に打ち、必要打点に届かない安い鳴きは見送ります。残り巡目が少ないほど打点より速度を優先します。鳴きはシャンテンが下がって役の道が残る場合にし、見込み打点が低い手では見送ります。待ちが悪くなる暗槓はしません。</li>
+          <li>CPU3人の性格は対局ごとにランダムに決まります（攻め型・守備型・打点型・速度型・門前型・鳴き型・バランス型から重ならない3つ。対局開始時のログに表示されます）。性格は押し引きの閾値、鳴きの頻度、打点と速度のどちらを重く見るか、リーチとダマテンの使い分けに効くので、同じ名前でも対局が変われば打ち筋が変わります。候補の評価がほぼ並んだ場面では、少しだけランダムに選ぶ揺らぎも入ります（テンパイを崩す・ベタオリをやめるような判断には入りません）。</li>
         </ul>
         <div class="modal-actions"><button class="btn primary" id="btn-rules-close" type="button">閉じる</button></div>
       </div>
@@ -1123,6 +1124,42 @@ function hasYakuWin(player, tile, isTsumo, ctx){
 "use strict";
 /* ================= game state ================= */
 const CPU_NAMES = ["タロウ", "ハナコ", "ジロウ"];
+/* CPUの性格：対局開始時に、重ならない3タイプをランダムに選んでCPU3人へ割り当てる。
+   各係数は1.0が標準で、振れ幅は弱くなりすぎない控えめな範囲に収める。
+   aggression=押し引き（高いほど押し、低いほど早めに降りる）
+   call=鳴き頻度 / value=打点志向 / speed=速度志向 / riichi=リーチ頻度 */
+const CPU_PERSONALITIES = [
+  { label:"攻め型",   aggression:1.24, call:1.10, value:0.94, speed:1.10, riichi:1.16 },
+  { label:"守備型",   aggression:0.76, call:0.90, value:1.00, speed:0.94, riichi:0.88 },
+  { label:"打点型",   aggression:1.00, call:0.84, value:1.30, speed:0.86, riichi:1.04 },
+  { label:"速度型",   aggression:1.10, call:1.24, value:0.84, speed:1.26, riichi:1.00 },
+  { label:"門前型",   aggression:0.92, call:0.68, value:1.10, speed:0.96, riichi:1.28 },
+  { label:"鳴き型",   aggression:1.12, call:1.34, value:0.92, speed:1.16, riichi:0.86 },
+  { label:"バランス型", aggression:1.00, call:1.00, value:1.00, speed:1.00, riichi:1.00 },
+];
+const DEFAULT_PERSONALITY = { label:"バランス型", aggression:1, call:1, value:1, speed:1, riichi:1 };
+function personalityOf(p){ return (p && p.personality) || DEFAULT_PERSONALITY; }
+function clampPersonality(v, lo, hi){ return Math.max(lo, Math.min(hi, v)); }
+/* 同じタイプでも対局ごとに少しだけ係数がずれるよう、小さな揺らぎを加える */
+function jitterPersonality(base){
+  const j = ()=> (Math.random()*2 - 1) * 0.035;
+  return {
+    label: base.label,
+    aggression: clampPersonality(base.aggression + j(), 0.72, 1.28),
+    call:       clampPersonality(base.call + j(), 0.64, 1.38),
+    value:      clampPersonality(base.value + j(), 0.80, 1.34),
+    speed:      clampPersonality(base.speed + j(), 0.82, 1.30),
+    riichi:     clampPersonality(base.riichi + j(), 0.82, 1.32),
+  };
+}
+function assignCpuPersonalities(){
+  const pool = CPU_PERSONALITIES.slice();
+  for(let i=pool.length-1;i>0;i--){
+    const k = (Math.random()*(i+1))|0;
+    const tmp = pool[i]; pool[i] = pool[k]; pool[k] = tmp;
+  }
+  for(let s=1;s<=3;s++) G.players[s].personality = jitterPersonality(pool[s-1]);
+}
 const G = {
   players: [], wall: [], wallIdx: 0, deadIdx: 0,
   doraIndicators: [], uraIndicators: [],
@@ -1134,7 +1171,7 @@ const G = {
   mjaiLog: [], mjaiKyokuOpen: false,
 };
 function newPlayer(seat){
-  return { seat:seat, name: seat===0 ? "あなた" : CPU_NAMES[seat-1], hand:[], melds:[], discards:[],
+  return { seat:seat, name: seat===0 ? "あなた" : CPU_NAMES[seat-1], personality:null, hand:[], melds:[], discards:[],
            score:25000, riichi:false, riichiMarkerPending:false, ippatsu:false, isDealer:false,
            tempFuriten:false, riichiFuriten:false,
            doubleRiichi:false, hasDiscarded:false, discardCalled:false };
@@ -1284,11 +1321,15 @@ function mjaiHoraTehai(p){
 
 function startGame(){
   G.players = [newPlayer(0), newPlayer(1), newPlayer(2), newPlayer(3)];
+  /* 性格は対局ごとにランダムに決め直す（同じ名前でも対局が変われば打ち筋が変わる）。
+     局が進んでも性格はその対局の間ずっと同じ */
+  assignCpuPersonalities();
   G.dealer = (Math.random()*4)|0; G.roundNum = 1; G.pot = 0; G.honba = 0; G.gameOver = false;
   G.mjaiLog = []; G.mjaiKyokuOpen = false;
   mjaiPush({ type:"start_game", names: G.players.map(p=>p.name), id: 0 });
   document.getElementById("log").innerHTML = "";
   log("対局開始。東風戦・25000点持ち。東1局の親は " + G.players[G.dealer].name + " です。");
+  log("CPUの性格：" + G.players.slice(1).map(p=>p.name + "＝" + p.personality.label).join("、") + "（対局ごとにランダム）");
   startRound();
 }
 function startRound(){
@@ -2219,6 +2260,16 @@ function analyzeSituation(p, totalDrawsLeft, selfDraws){
   }
   if(phase==="late" || phase==="final"){ speedW *= 1.3; valueW *= 0.65; }
   else if(phase==="early"){ valueW *= 1.15; }
+  /* 性格係数を重ねる：攻め型は放銃損失の重みが下がって押しに寄り、守備型はその逆。
+     打点型は打点の重み、速度型は受け入れ（速度）の重みが上がる。
+     係数自体は控えめな範囲でも打ち筋に差が出るよう、1.0からのずれを少し増幅して効かせる。
+     オーラスの順位条件そのもの（need等）は性格で変えない */
+  const pers = personalityOf(p);
+  const aggF = 1 + (pers.aggression - 1) * 1.6;
+  defense /= aggF;
+  push *= aggF;
+  valueW *= 1 + (pers.value - 1) * 1.8;
+  speedW *= 1 + (pers.speed - 1) * 1.8;
   return { rank:rank, above:above, below:below, gapAbove:gapAbove, leadBelow:leadBelow,
            isLast:isLast, need:need, needFromAbove:needFromAbove, phase:phase,
            defense:defense, push:push, valueW:valueW, speedW:speedW, selfDraws:selfDraws };
@@ -2240,8 +2291,10 @@ function cpuChooseDiscard(p){
   const selfDraws = Math.max(0, Math.ceil(totalDrawsLeft / 4));
   const seenSum = baseSeen.reduce((a,b)=>a+b, 0);
   const unknown = Math.max(1, 136 - seenSum - p.hand.length);
-  /* (2) 点数状況：順位・点差・オーラス条件・残り巡目から攻守と速度／打点の重みを決める */
+  /* (2) 点数状況：順位・点差・オーラス条件・残り巡目から攻守と速度／打点の重みを決める
+     （性格係数は analyzeSituation 側で重ねてある） */
   const sit = analyzeSituation(p, totalDrawsLeft, selfDraws);
+  const pers = personalityOf(p);
   const ownCountsAll = countsOf(p.hand);
   /* evaluate every distinct discard type */
   const cands = [];
@@ -2270,19 +2323,23 @@ function cpuChooseDiscard(p){
     let dealLoss = dinfo.loss;
     /* (2) 押し引きは点数状況で変わる：
        - オーラスのラス目など「攻め」では、好形1シャンテンでも押しに寄せる
-       - オーラスのトップ目など「守り」では、テンパイ以外は押しに寄せない */
-    let pushing = uke.shanten===0 || (uke.shanten===1 && uke.tiles>=6 && est.score>=7700);
-    if(sit.push>=1.4 && uke.shanten===1 && uke.tiles>=4 && est.score>=5200) pushing = true;
+       - オーラスのトップ目など「守り」では、テンパイ以外は押しに寄せない
+       性格の攻撃性でも閾値をずらす：攻め型は少し安い・狭い1シャンテンでも押し、
+       守備型は満貫級でも受け入れが広くないと押しに寄せない */
+    let pushing = uke.shanten===0 || (uke.shanten===1 && uke.tiles>=Math.round(6/pers.aggression) && est.score>=7700/pers.aggression);
+    if(sit.push>=1.4 && uke.shanten===1 && uke.tiles>=Math.round(4/pers.aggression) && est.score>=5200/pers.aggression) pushing = true;
     if(sit.defense>=1.4 && uke.shanten!==0) pushing = false;
     if(pushing) dealLoss *= sit.push>=1.4 ? 0.32 : 0.45;
     dealLoss *= sit.defense;
     /* 損失の上限：攻めている手では低く抑え、安全牌で手を壊す選択が勝たないようにする。
        逆に、見込みの薄い手（2シャンテン以下・安い・終盤）や守り局面では上限を上げ、
-       期待損失がそのまま効いて安全牌へのベタオリが選べるようにする */
+       期待損失がそのまま効いて安全牌へのベタオリが選べるようにする。
+       上限自体も攻撃性で少しだけずらす（攻め型は損失を多めに許容し、守備型は早めに頭打ち） */
     const weakHand = uke.shanten>=2 || est.score<=3900 || (uke.shanten===1 && uke.tiles<6) || sit.defense>=1.45;
-    const lossCap = pushing ? 1100 : weakHand ? 2400 : 800;
+    const lossCap = (pushing ? 1100 : weakHand ? 2400 : 800) * (0.85 + 0.15*pers.aggression);
     if(dealLoss > lossCap) dealLoss = lossCap;
-    let ev = pWin * est.score - dealLoss;
+    /* 打点志向の性格は、見込み打点の価値を高く見積もる（速度型はその逆） */
+    let ev = pWin * est.score * (1 + (pers.value-1)*0.7) - dealLoss;
     /* (2) オーラスの順位条件：上の順位を抜ける打点に届く候補には順位1つ分の価値を上乗せし、
        終盤でテンパイしても必要打点に届かない候補は割り引く（届く手を残す候補があればそちらが勝つ） */
     if(sit.isLast && sit.rank>1 && est.score>0){
@@ -2290,9 +2347,28 @@ function cpuChooseDiscard(p){
       else if(uke.shanten===0 && (sit.phase==="late" || sit.phase==="final")) ev -= pWin * 600;
     }
     /* 期待値を主軸に、同程度なら受け入れの広さ・形・手役の含みで選ぶ。
-       受け入れ（速度）と手役の含み（打点）の重みは残り巡目と点数状況で入れ替える */
-    let score = ev*10 + uke.tiles*14*sit.speedW + uke.kinds*40*sit.speedW + shapeBonus(counts)*0.6 + valueBonus(p, total)*0.15*sit.valueW;
-    if(obj.red) score -= 650;                       /* keep aka-dora */
+       受け入れ（速度）と手役の含み（打点）の重みは残り巡目・点数状況・性格で入れ替える
+       （sit.speedW / sit.valueW には性格係数が入っている）。
+       性格の好みも直接足す：速度型は和了確率の高い候補を、打点型は見込み打点の高い候補を
+       余分に評価するので、期待値が近い候補同士では性格で選択が分かれる */
+    /* 性格の好み（牌の残し方）：鳴き型はポンできる対子を残し、門前型は対子をほぐして順子寄りに。
+       守備型は将来の安全牌（1・9・字牌）を抱え、攻め型はそれを切って形を優先する。
+       打点型は一色への寄りを余分に評価する */
+    let pairCount = 0, safeReserve = 0;
+    const suitCntAfter = [0,0,0]; let honorAfter = 0;
+    for(let t=0;t<34;t++){
+      if(counts[t]>=2) pairCount++;
+      if(isTermOrHonor(t)) safeReserve += counts[t];
+      if(t<27) suitCntAfter[(t/9)|0] += total[t]; else honorAfter += total[t];
+    }
+    const domAfter = Math.max(suitCntAfter[0], suitCntAfter[1], suitCntAfter[2]) + honorAfter;
+    let score = ev*10 + uke.tiles*14*sit.speedW + uke.kinds*40*sit.speedW
+      + shapeBonus(counts)*0.6*(0.65 + 0.35*pers.speed) + valueBonus(p, total)*0.15*sit.valueW
+      + pWin*20000*(pers.speed-1) + est.score*0.10*(pers.value-1)
+      + pairCount*180*(pers.call-1)
+      + Math.min(safeReserve, 4)*140*(1-pers.aggression)
+      + domAfter*50*(pers.value-1);
+    if(obj.red) score -= 650 * pers.value;          /* keep aka-dora（打点型ほど赤を抱える） */
     cands.push({ obj:obj, type:tile.t, shanten:uke.shanten, ukeTiles:uke.tiles, score:score, danger:danger, ev:ev, estScore:est.score });
   }
   if(!cands.length) return p.hand[p.hand.length-1];
@@ -2304,23 +2380,58 @@ function cpuChooseDiscard(p){
   const minShanten = Math.min.apply(null, cands.map(c=>c.shanten));
   let pool = cands.filter(c=>c.shanten===minShanten);
   const poolBestEst = Math.max.apply(null, pool.map(c=>c.estScore));
-  const jumpers = (selfDraws>=5 && sit.defense<1.4)
-    ? cands.filter(c=> c.shanten===minShanten+1 && c.estScore>=7700 && c.estScore>=poolBestEst+3000)
+  /* 打点狙いの後退は性格でも変わる：打点型は少し小さい打点の跳ね上がりでも・少し遅い巡目でも狙い、
+     速度型は大きな跳ね上がりがないとシャンテンを犠牲にしない */
+  const jumpDraws = pers.value>=1.18 ? 4 : pers.speed>=1.18 ? 6 : 5;
+  const jumpMargin = 3000 / pers.value * pers.speed;
+  const jumpers = (selfDraws>=jumpDraws && sit.defense<1.4)
+    ? cands.filter(c=> c.shanten===minShanten+1 && c.estScore>=7700 && c.estScore>=poolBestEst+jumpMargin)
     : [];
   if(jumpers.length) pool = pool.concat(jumpers);
   /* (1)+(2) 守りの候補：脅威がいて、手が弱い／守り局面／終盤のときは、
      シャンテンが1〜2つ後退しても現物級に安全な牌を候補に加える（ベタオリ）。
-     期待損失の差がスコアに効いているので、安全な候補が本当に得なときだけ選ばれる */
+     期待損失の差がスコアに効いているので、安全な候補が本当に得なときだけ選ばれる。
+     守備型は1シャンテンでも降り候補を検討し、後退幅も広めに取る */
   if(threats.length){
-    const foldRange = sit.defense>=1.45 ? minShanten+2 : minShanten+1;
-    const weakOrLate = minShanten>=2 || sit.defense>=1.25 || sit.phase==="late" || sit.phase==="final";
+    const foldRange = (sit.defense>=1.45 || pers.aggression<=0.82) ? minShanten+2 : minShanten+1;
+    const weakOrLate = minShanten>=2 || sit.defense>=1.25 || sit.phase==="late" || sit.phase==="final"
+      || (pers.aggression<=0.85 && minShanten>=1);
     if(weakOrLate){
       const safe = cands.filter(c=> c.shanten>minShanten && c.shanten<=foldRange && c.danger<=15 && !pool.includes(c));
       if(safe.length) pool = pool.concat(safe);
     }
   }
   pool.sort((a,b)=> b.score - a.score);
-  return pool[0].obj;
+  return pickCpuDiscardCandidate(pool).obj;
+}
+/* 同点近傍の揺らぎ：候補スコアがほぼ並んだ場面だけ、重み付きランダムで選ぶ。
+   致命的な判断にはランダムを入れないため、対象は最善候補と同シャンテンで
+   スコア差が小さい候補だけに限る（テンパイを崩す・ベタオリをやめる、といった
+   後退候補へは振れない）。最善が現物級に安全な牌のときは、危険な牌も対象から外す */
+function pickCpuDiscardCandidate(pool){
+  const top = pool[0];
+  if(!top || pool.length<2) return top;
+  const near = [top];
+  for(let i=1;i<pool.length;i++){
+    const c = pool[i];
+    if(c.shanten !== top.shanten) continue;
+    if(top.score - c.score > 200) continue;
+    if(top.danger<=15 && c.danger>20) continue;
+    near.push(c);
+  }
+  if(near.length<2) return top;
+  let totalW = 0;
+  const weights = near.map(c=>{
+    const w = Math.exp(-(top.score - c.score) / 85);
+    totalW += w;
+    return w;
+  });
+  let r = Math.random() * totalW;
+  for(let i=0;i<near.length;i++){
+    r -= weights[i];
+    if(r < 0) return near[i];
+  }
+  return top;
 }
 /* riichi decision for the discard cpuChooseDiscard picked, based on expected value:
    compare the damaten hand's estimated score against the riichi gain.
@@ -2358,12 +2469,17 @@ function cpuRiichiDecision(p, disc){
     if(sitR.rank===4 && waitTiles >= 2) return true; /* ラス目は点数を伸ばすリーチを優先 */
   }
   /* 満貫級のダマテンは、待ちが狭ければ隠したままロン率を取る。
-     待ちが広ければリーチの上乗せ（1翻＋一発・裏ドラ期待）の方が期待値が高い */
-  if(damaten.score >= 7700 && waitTiles <= 4) return false;
-  if(waitTiles >= 4) return true;
-  if(waitTiles >= 2) return true;
-  /* 単騎などの1枚待ちは、安い手の親だけリーチして点数を伸ばす */
-  return p.seat===G.dealer && damaten.score < 5200;
+     待ちが広ければリーチの上乗せ（1翻＋一発・裏ドラ期待）の方が期待値が高い。
+     性格のリーチ頻度で「隠す待ちの広さ」をずらす：門前型・攻め型は満貫でも
+     3枚待ち以上ならリーチし、守備型・鳴き型は5枚待ちでも隠すことがある */
+  const pers = personalityOf(p);
+  const damaWaitLimit = Math.max(2, Math.min(6, Math.round(4 - (pers.riichi - 1) * 8)));
+  if(damaten.score >= 7700 && waitTiles <= damaWaitLimit) return false;
+  if(waitTiles >= 6) return true;
+  if(waitTiles >= 4) return pers.riichi>=0.85 || damaten.score < 3900;
+  if(waitTiles >= 2) return pers.riichi>=0.92 || damaten.score < 5200;
+  /* 単騎などの1枚待ちは、安い手の親か、リーチ好きの性格だけリーチして点数を伸ばす */
+  return (p.seat===G.dealer && damaten.score < 5200) || (pers.riichi>=1.20 && damaten.score < 7700);
 }
 /* After opening the hand with a call, can it still reach ANY yaku?
    handCounts: counts of the tiles left in hand after using the called tiles.
@@ -2521,6 +2637,7 @@ function chiConfirmsSanshoku(afterDiscardCounts, melds, chiSeqStart){
    ドラが多いほど potential が上がって鳴きやすくなる。すでに副露している手は敷居を1下げる */
 function cpuCallValueOk(p, handCountsAfterCall, meldsAfter, afterShanten, totalTileObjs){
   const doraTypes = G.doraIndicators.map(nextDora);
+  const pers = personalityOf(p);
   /* (2) 点数状況：オーラスで必要打点が満貫級なのに、鳴いて安いテンパイに固定してしまうと
      順位が動かないまま終局する。まだ巡目が残っているなら門前で打点を伸ばす道を残す */
   if(afterShanten<=0){
@@ -2528,6 +2645,12 @@ function cpuCallValueOk(p, handCountsAfterCall, meldsAfter, afterShanten, totalT
     if(sit0.isLast && sit0.rank>1 && sit0.needFromAbove>=5200 && sit0.selfDraws>=3){
       const est0 = estimateHandValue(p, handCountsAfterCall, meldsAfter, totalTileObjs || null, false);
       if(est0.score>0 && est0.score < sit0.needFromAbove) return false;
+    }
+    /* 門前型は、巡目に余裕があるうちは安いテンパイで開かず、門前リーチの道を残す
+       （すでに開いている手や、満貫級のテンパイでは鳴く） */
+    if(p.melds.length===0 && pers.call<=0.78 && sit0.selfDraws>=5){
+      const est0 = estimateHandValue(p, handCountsAfterCall, meldsAfter, totalTileObjs || null, false);
+      if(est0.score>0 && est0.score<=3900) return false;
     }
     return true;
   }
@@ -2556,9 +2679,15 @@ function cpuCallValueOk(p, handCountsAfterCall, meldsAfter, afterShanten, totalT
     else sitAdj = 1; /* 射程圏内：速さ優先で通しやすく */
   }
   if(sit.selfDraws<=4 && afterShanten>=2) sitAdj -= 1;
-  if(afterShanten===1) return potential + openBonus + richHand + sitAdj >= 1;
-  if(afterShanten===2) return potential + openBonus + richHand + sitAdj >= 2;
-  return potential + openBonus + richHand + sitAdj >= 5;
+  /* 性格の鳴き頻度：鳴き型・速度型は見込みが少し薄くても鳴き、門前型・打点型は
+     見込みが十分でないと開かない。敷居は整数なので、見込み打点の端数も足して
+     係数の小さな差でも境界の鳴き判断が分かれるようにする
+     （バランス型では端数だけでは敷居を越えないので従来通り） */
+  const callAdj = (pers.call - 1) * 3 + Math.min(0.9, est.score / 12000);
+  const gate = potential + openBonus + richHand + sitAdj + callAdj;
+  if(afterShanten===1) return gate >= 1;
+  if(afterShanten===2) return gate >= 2;
+  return gate >= 5;
 }
 function cpuWantsPon(p, tile){
   if(p.riichi) return false;
@@ -2569,13 +2698,17 @@ function cpuWantsPon(p, tile){
   const after = effBestAfterDiscard(counts, p.melds.length+1);
   let want = false;
   if(after < cur) want = true;
+  /* シャンテンが下がらないポンをどこまで許すかは性格次第：
+     鳴き型・速度型は3シャンテンから仕掛け、門前型は1シャンテンまで待つ */
+  const pers = personalityOf(p);
+  const sameShantenLimit = pers.call>=1.15 ? 3 : pers.call<=0.80 ? 1 : 2;
   const seatWind = 27 + ((p.seat - G.dealer + 4) % 4);
   const isYakuhai = tile.t>=31 || tile.t===seatWind || tile.t===27;
-  if(isYakuhai && after===cur && cur<=2) want = true;
+  if(isYakuhai && after===cur && cur<=sameShantenLimit) want = true;
   /* ドラの対子も打点の芯になるので、シャンテンが下がらなくても早めに鳴く */
   const doraTypes = G.doraIndicators.map(nextDora);
-  if(after===cur && cur<=2 && doraTypes.includes(tile.t)) want = true;
-  if(after===cur && cur<=2 && isSimple(tile.t)){
+  if(after===cur && cur<=sameShantenLimit && doraTypes.includes(tile.t)) want = true;
+  if(after===cur && cur<=sameShantenLimit && isSimple(tile.t)){
     const total = countsOf(p.hand.concat(allMeldTiles(p)));
     let simples = 0, tot = 0;
     for(let t=0;t<34;t++){ tot += total[t]; if(isSimple(t)) simples += total[t]; }
@@ -2592,6 +2725,7 @@ function cpuWantsPon(p, tile){
 }
 function cpuChiChoice(p, tile, options){
   if(p.riichi) return null;
+  const pers = personalityOf(p);
   const counts0 = countsOf(p.hand);
   if(p.melds.length===0 && shantenChiitoi(counts0) <= 1) return null;
   const cur = effBestAfterDiscard(counts0.slice(), p.melds.length);
@@ -2621,9 +2755,18 @@ function cpuChiChoice(p, tile, options){
     const tanyaoOk = optAfterDiscard && chiConfirmsTanyao(optAfterDiscard, chiMelds);
     const sanshokuOk = optAfterDiscard && chiConfirmsSanshoku(optAfterDiscard, chiMelds, chiSeqStart);
     if(optShanten===cur && !tanyaoOk && !sanshokuOk) continue;
+    /* 門前型は、遠い手（2シャンテン以上）では三色同順が確定する場合以外チーで開かない */
+    if(p.melds.length===0 && pers.call<=0.78 && optShanten>=2 && !sanshokuOk) continue;
     /* (3) 安い手は鳴かない：見込み打点が低ければ見送る（テンパイチーは cpuCallValueOk 側で通る） */
     if(!cpuCallValueOk(p, c2, chiMelds, optShanten, totalObjs)) continue;
-    const key = [-optShanten, optUke];
+    /* チーの形の選び方も性格で寄せる：速度型は受け入れの広さ、打点型はドラ・役牌などの含みを重く見る */
+    let optValue = 0;
+    if(optAfterDiscard){
+      const totalAfter = optAfterDiscard.slice();
+      for(const m of chiMelds) for(const x of m.tiles) totalAfter[x.t]++;
+      optValue = valueBonus(p, totalAfter);
+    }
+    const key = [-optShanten, optUke*22*pers.speed + optValue*0.08*pers.value];
     if(!bestKey || key[0] > bestKey[0] || (key[0]===bestKey[0] && key[1] > bestKey[1])){ bestKey = key; bestOpt = { opt:o, shanten:optShanten, uke:optUke }; }
   }
   if(!bestOpt) return null;
@@ -2634,11 +2777,21 @@ function cpuWantsChi(p, tile, options){
 }
 function cpuWantsKan(p, tile){
   if(p.riichi) return false;
+  const pers = personalityOf(p);
   const counts = countsOf(p.hand);
   const cur = effBestAfterDiscard(counts.slice(), p.melds.length);
   counts[tile.t] -= 3;
   const after = effBestAfterDiscard(counts, p.melds.length+1);
-  if(!(after < cur || after <= 0)) return false;
+  /* 鳴き型・速度型は、シャンテンが下がらなくても近い手なら大明槓で嶺上とドラ表示に賭ける。
+     門前型は、遠い手では役牌・ドラのカン以外は開かない */
+  const eagerKan = pers.call>=1.15 && after===cur && cur<=1;
+  if(!(after < cur || after <= 0 || eagerKan)) return false;
+  if(pers.call<=0.78 && after>=2){
+    const seatWind = 27 + ((p.seat - G.dealer + 4) % 4);
+    const isYakuhai = tile.t>=31 || tile.t===seatWind || tile.t===27;
+    const doraTypes = G.doraIndicators.map(nextDora);
+    if(!isYakuhai && !doraTypes.includes(tile.t)) return false;
+  }
   /* never open the hand into yakunashi: some yaku must remain reachable */
   const used = p.hand.filter(x=>x.t===tile.t).slice(0,3);
   const kanMelds = p.melds.concat([{ kind:"kan", tiles:[used[0], used[1], used[2], tile], open:true }]);
@@ -2649,6 +2802,7 @@ function cpuWantsKan(p, tile){
 }
 function cpuKanChoice(p){
   if(p.riichi) return null; /* don't risk changing a riichi wait */
+  const pers = personalityOf(p);
   const counts = countsOf(p.hand);
   const seen = seenCounts();
   /* カン前の最善：1枚切った後のシャンテンと受け入れ（テンパイなら待ち）枚数 */
@@ -2668,10 +2822,21 @@ function cpuKanChoice(p){
     /* シャンテンが悪化する暗槓はしない。テンパイ時は待ちが減る暗槓もしない */
     if(curBest && after.shanten > curBest.shanten) continue;
     if(curBest && curBest.shanten===0 && after.tiles < curBest.tiles) continue;
+    /* 門前型は遠い手では暗槓も控える（ドラの暗槓と、近い手の暗槓はする） */
+    if(pers.call<=0.75 && after.shanten>=2){
+      const doraTypes = G.doraIndicators.map(nextDora);
+      if(!doraTypes.includes(t)) continue;
+    }
     return { type:"ankan", t:t };
   }
   for(const m of p.melds){
-    if(m.kind==="pon" && p.hand.some(x=>x.t===m.tiles[0].t)) return { type:"kakan", t:m.tiles[0].t };
+    if(m.kind==="pon" && p.hand.some(x=>x.t===m.tiles[0].t)){
+      /* 守備型は、リーチが入っている場面では槍槓と新ドラのリスクを避けて加槓を見送る。
+         門前型も遠い手では加槓を急がない */
+      if(pers.aggression<=0.85 && G.players.some(q=>q.seat!==p.seat && q.riichi)) return null;
+      if(pers.call<=0.75 && curBest && curBest.shanten>=2) return null;
+      return { type:"kakan", t:m.tiles[0].t };
+    }
   }
   return null;
 }
